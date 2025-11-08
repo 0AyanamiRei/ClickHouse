@@ -504,7 +504,7 @@ void MergeTreeDataPartWriterWide::writeColumn(
                         backQuoteIfNeed(name_and_type.name), getCurrentMark());
 
     const auto & [name, type] = name_and_type;
-    auto [it, inserted] = serialization_states.emplace(name, nullptr);
+    auto [it, inserted] = serialization_states.try_emplace(name, nullptr);
     auto serialization = getSerialization(name_and_type.name);
 
     if (inserted)
