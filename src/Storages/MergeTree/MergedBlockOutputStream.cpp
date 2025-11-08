@@ -405,6 +405,8 @@ void MergedBlockOutputStream::writeImpl(const Block & block, const IColumn::Perm
     if (!rows)
         return;
 
+    /// MergeTreeDataPartWriterCompact
+    /// MergeTreeDataPartWriterWide
     writer->write(block, permutation);
     if (reset_columns)
         new_serialization_infos.add(block);

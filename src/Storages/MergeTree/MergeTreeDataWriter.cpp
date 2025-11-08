@@ -444,6 +444,10 @@ std::vector<AsyncInsertInfoPtr> scatterAsyncInsertInfoBySelector(AsyncInsertInfo
     return result;
 }
 
+/// 函数功能: 将一个Block按照分区键拆分成多个分区的Block
+/// 例如: PARTITION BY (toYYYYMM(date), cityHash64(user_id) % 10)
+/// 输入: 包含1000行数据的Block, 可能涉及多个不同的分区
+/// 输出: BlocksWithPartition数组, 每个元素包含属于同一分区的数据Block和对应的分区值
 BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
     Block && block, size_t max_parts, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, AsyncInsertInfoPtr async_insert_info)
 {
@@ -453,6 +457,7 @@ BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
 
     metadata_snapshot->check(block, true);
 
+    /// case1: 表没有定义分区键, 所有数据都属于同一个分区
     if (!metadata_snapshot->hasPartitionKey()) /// Table is not partitioned.
     {
         result.emplace_back(block, Row{});
@@ -464,10 +469,21 @@ BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
         return result;
     }
 
+    /// case2: 表有分区键, 需要按分区拆分数据
+
+    /// 步骤1: 在block_copy上执行分区表达式, 计算出分区键列
+    /// 例如: 原始block有列 [date, user_id, value], 执行后block_copy会新增两列:
+    ///       - "toYYYYMM(date)" 列, 值如 [202301, 202301, 202302, ...]
+    ///       - "moduloLegacy(cityHash64(user_id), 10)" 列, 值如 [3, 7, 3, ...]
     Block block_copy = block;
     /// After expression execution partition key columns will be added to block_copy with names regarding partition function.
+    /// 在block上计算分区key的列,  返回分区key的列名和类型 "NamesAndTypesList"
+    /// 返回 {"toYYYYMM(date)", UInt32}  {"moduloLegacy(cityHash64(user_id), 10)", UInt8}
     auto partition_key_names_and_types = MergeTreePartition::executePartitionByExpression(metadata_snapshot, block_copy, context);
 
+    /// 步骤2: 提取分区键列的指针, 并检查是否所有行的分区值都相同
+    /// partition_columns: [指向"toYYYYMM(date)"列的指针, 指向"moduloLegacy(...)"列的指针]
+    /// all_partition_columns_are_equal: 如果所有行的分区值都相同则为true (优化路径)
     ColumnRawPtrs partition_columns;
     partition_columns.reserve(partition_key_names_and_types.size());
     bool all_partition_columns_are_equal = true;
@@ -485,20 +501,45 @@ BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
         return partition;
     };
 
+    /// 步骤4: 根据分区值是否相同, 选择不同的处理路径
     if (!all_partition_columns_are_equal)
     {
+        /// 路径A: 数据涉及多个分区, 需要拆分
+        /// 例如: 1000行数据分布在5个不同的分区中
+        
+        /// 步骤4.1: 构建散列选择器
+        /// partition_num_to_first_row: 每个分区的第一行在原始block中的行号
+        /// selector: 每一行应该分配到哪个分区编号
+        ///
+        /// 基于上面8行数据的示例, buildScatterSelector 分析后得到:
+        ///   发现了5个不同的分区组合:
+        ///     分区0: (202301, 3) - 首次出现在 row 0
+        ///     分区1: (202301, 7) - 首次出现在 row 1
+        ///     分区2: (202302, 3) - 首次出现在 row 2
+        ///     分区3: (202301, 5) - 首次出现在 row 3
+        ///     分区4: (202302, 7) - 首次出现在 row 4
+        ///     分区5: (202302, 1) - 首次出现在 row 6
+        ///
+        ///   partition_num_to_first_row = [0, 1, 2, 3, 4, 6]  (6个分区的首行索引)
+        ///
+        ///   selector = [0, 1, 2, 3, 4, 0, 5, 1]  (每行对应的分区编号)
         PODArray<size_t> partition_num_to_first_row;
         IColumn::Selector selector;
         buildScatterSelector(partition_columns, partition_num_to_first_row, selector, max_parts, context);
 
+        /// 步骤4.2: 如果有异步插入信息, 也按分区拆分
         auto async_insert_info_with_partition = scatterAsyncInsertInfoBySelector(async_insert_info, selector, partition_num_to_first_row.size());
 
+        /// 步骤4.3: 为每个分区创建空的Block框架, 并记录分区值
+        /// 基于上面的示例, 创建6个BlockWithPartition对象
         size_t partitions_count = partition_num_to_first_row.size();
         result.reserve(partitions_count);
 
         for (size_t i = 0; i < partitions_count; ++i)
             result.emplace_back(block.cloneEmpty(), get_partition(partition_num_to_first_row[i]));
 
+        /// 步骤4.4: 将原始block的每一列按selector拆分到对应的分区Block中
+        /// 基于 selector = [0, 1, 2, 3, 4, 0, 5, 1], 将8行数据scatter到6个分区:
         for (size_t col = 0; col < block.columns(); ++col)
         {
             MutableColumns scattered = block.getByPosition(col).column->scatter(partitions_count, selector);
@@ -506,6 +547,7 @@ BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
                 result[i].block.getByPosition(col).column = std::move(scattered[i]);
         }
 
+        /// 步骤4.5: 将异步插入信息分配到各个分区
         for (size_t i = 0; i < async_insert_info_with_partition.size(); ++i)
         {
             if (async_insert_info_with_partition[i] == nullptr)
@@ -522,9 +564,12 @@ BlocksWithPartition MergeTreeDataWriter::splitBlockIntoParts(
     }
     else
     {
+        /// 路径B: 所有数据都属于同一个分区 (常见优化场景)
+        /// 例如: 1000行数据的分区值都是 (202301, 3)
         /// A typical case is when there is one partition (you do not need to split anything).
         /// NOTE: returning a copy of the original block so that calculated partition key columns
         /// do not interfere with possible calculated primary key columns of the same name.
+        /// 直接返回原始block和分区值, 无需拆分
         result.emplace_back(block, get_partition(0));
         if (async_insert_info != nullptr)
         {
@@ -660,6 +705,7 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         if (column.type->hasDynamicSubcolumnsDeprecated())
             column.type = block.getByName(column.name).type;
 
+    // 计算MinMax索引
     auto minmax_idx = std::make_shared<IMergeTreeDataPart::MinMaxIndex>();
     minmax_idx->update(block, MergeTreeData::getMinMaxColumnsNames(metadata_snapshot->getPartitionKey()));
 
@@ -667,12 +713,17 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         && context->getSettingsRef()[Setting::optimize_on_insert]
         && data.merging_params.mode != MergeTreeData::MergingParams::Ordinary;
 
+    /// level = 0：表示该 part 是通过直接插入（insert）创建的，还没有经过任何合并
+    /// level > 0：每经过一次合并，level 就加 1
+    /// https://clickhouse.com/docs/operations/settings/settings#optimize_on_insert
+    /// optimize_on_insert打开 在写入时就会进行合并
     UInt32 new_part_level = optimize_on_insert ? 1 : 0;
     MergeTreePartInfo new_part_info(std::move(partition_id), block_number, block_number, new_part_level);
 
     if (!source_parts_set.empty())
         new_part_info.mutation = source_parts_set.getMaxDataVersion();
 
+    /// getPartNameV0和getPartNameV1的区别是什么
     String part_name;
     if (data.format_version < MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)
     {
@@ -750,7 +801,9 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
 
     ProfileEvents::increment(ProfileEvents::MergeTreeDataWriterBlocks);
 
-    /// Sort
+    /// Sort : 只是逻辑上排序了行号
+    /// IColumn::Permutation = PaddedPODArray<size_t>;
+    /// perm[x]=y, 表示排序前的第y行被重排到了第x行。排序仅生成perm，不拷贝数据
     IColumn::Permutation * perm_ptr = nullptr;
     IColumn::Permutation perm;
     if (!sort_description.empty())
@@ -766,6 +819,9 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
             ProfileEvents::increment(ProfileEvents::MergeTreeDataWriterBlocksAlreadySorted);
     }
 
+    /// 按排序键将行横向划分为若干“等值区间”（equal ranges），也就是排序键值完全相同的一组行，每个区间内部的非排序键列可以随意重排。
+    /// 对每个等值区间中的非排序键列估算基数
+    /// 在每个等值区间内部，以估算基数从小到大对这些列排序（基数小的列优先），从而拉长非排序键列的相同值连续段，提升压缩率。
     if ((*data.getSettings())[MergeTreeSetting::optimize_row_order]
             && data.merging_params.mode == MergeTreeData::MergingParams::Mode::Ordinary) /// Nobody knows if this optimization messes up specialized MergeTree engines.
     {
@@ -942,6 +998,7 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(
         /*blocks_are_granules_size=*/ false,
         context->getWriteSettings());
 
+    /// 写入数据
     out->writeWithPermutation(block, perm_ptr);
 
     for (const auto & projection : metadata_snapshot->getProjections())

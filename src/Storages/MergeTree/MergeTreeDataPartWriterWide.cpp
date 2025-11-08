@@ -328,6 +328,7 @@ void MergeTreeDataPartWriterWide::write(const Block & block, const IColumnPermut
     if (settings.rewrite_primary_key)
         primary_key_block = getIndexBlockAndPermute(block, metadata_snapshot->getPrimaryKeyColumns(), permutation);
 
+    /// 这里会将所有Column 按照 permutation排序
     Block skip_indexes_block = getIndexBlockAndPermute(block, getSkipIndicesColumns(), permutation);
 
     auto it = columns_list.begin();
@@ -504,7 +505,8 @@ void MergeTreeDataPartWriterWide::writeColumn(
                         backQuoteIfNeed(name_and_type.name), getCurrentMark());
 
     const auto & [name, type] = name_and_type;
-    auto [it, inserted] = serialization_states.emplace(name, nullptr);
+    auto [it, inserted] = serialization_states.try_emplace(name, nullptr);
+    /// auto [it, inserted] = serialization_states.emplace(name, nullptr);
     auto serialization = getSerialization(name_and_type.name);
 
     if (inserted)
