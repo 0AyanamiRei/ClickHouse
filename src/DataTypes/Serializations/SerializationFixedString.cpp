@@ -67,7 +67,16 @@ void SerializationFixedString::deserializeBinary(IColumn & column, ReadBuffer & 
     }
 }
 
+/// offset = granule.start_row
+/// limit = granule.rows_to_write
+/// 从column的offset开始，写limit行数据到ostr
 
+/* e.g.
+FixedString(3)，["ABC", "XY", "9"]
+column = ['A','B','C','X','Y','\0','9','\0','\0']
+offset=1, limit=2 表示写入 "XY"和"9"  => ['X','Y','\0','9','\0','\0']
+
+*/
 void SerializationFixedString::serializeBinaryBulk(const IColumn & column, WriteBuffer & ostr, size_t offset, size_t limit) const
 {
     const ColumnFixedString::Chars & data = typeid_cast<const ColumnFixedString &>(column).getChars();

@@ -505,8 +505,7 @@ void MergeTreeDataPartWriterWide::writeColumn(
                         backQuoteIfNeed(name_and_type.name), getCurrentMark());
 
     const auto & [name, type] = name_and_type;
-    auto [it, inserted] = serialization_states.try_emplace(name, nullptr);
-    /// auto [it, inserted] = serialization_states.emplace(name, nullptr);
+    auto [it, inserted] = serialization_states.emplace(name, nullptr);
     auto serialization = getSerialization(name_and_type.name);
 
     if (inserted)
@@ -540,6 +539,7 @@ void MergeTreeDataPartWriterWide::writeColumn(
             last_non_written_marks[name] = getCurrentMarksForColumn(name_and_type, offset_columns);
         }
 
+        /// 写到 xxx.bin
         writeSingleGranule(
            name_and_type,
            column,
@@ -556,6 +556,7 @@ void MergeTreeDataPartWriterWide::writeColumn(
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "No mark was saved for incomplete granule for column {}", backQuoteIfNeed(name));
 
             for (const auto & mark : marks_it->second)
+                /// 写到.mrk2
                 flushMarkToFile(mark, index_granularity->getMarkRows(granule.mark_number));
             last_non_written_marks.erase(marks_it);
         }

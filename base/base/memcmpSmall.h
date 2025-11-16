@@ -396,11 +396,15 @@ inline int memcmpSmallLikeZeroPaddedAllowOverflow15(const Char * a, size_t a_siz
 template <typename Char>
 inline int memcmpSmallAllowOverflow15(const Char * a, const Char * b, size_t size)
 {
+    /// 由于使用 _mm_loadu_si128 可能读取超出边界的数据（unaligned + 溢出），需手动“消毒”
+    /// 在高性能代码中，即使有“非法”内存访问，只要控制在界内，也可以通过 sanitizer 钩子绕过检查
     __msan_unpoison_overflow_15(a, size);
     __msan_unpoison_overflow_15(b, size);
 
     for (size_t offset = 0; offset < size; offset += 16)
     {
+        /// 每次读16个字节, 128比特
+        /// 具体来说就是每次
         uint16_t mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
             _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + offset)),
             _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + offset))));
@@ -410,6 +414,7 @@ inline int memcmpSmallAllowOverflow15(const Char * a, const Char * b, size_t siz
         {
             offset += std::countr_zero(mask);
 
+            /// 允许溢出的处理
             if (offset >= size)
                 return 0;
 

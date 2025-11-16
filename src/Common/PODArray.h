@@ -37,6 +37,7 @@ namespace DB
   * Designed for a small number of large arrays (rather than a lot of small ones).
   * To be more precise - for use in ColumnVector.
   * It differs from std::vector in that it does not initialize the elements.
+  * 和std::vector的区别在于不会初始化元素
   *
   * Made noncopyable so that there are no accidental copies. You can copy the data using `assign` method.
   *
@@ -46,6 +47,7 @@ namespace DB
   * Then the memory is allocated at least initial_bytes bytes.
   *
   * If you insert elements with push_back, without making a `reserve`, then PODArray is about 2.5 times faster than std::vector.
+  * 不使用reserve, 直接push_back PODArray会比std::vector快很多
   *
   * The template parameter `pad_right` - always allocate at the end of the array as many unused bytes.
   * Can be used to make optimistic reading, writing, copying with unaligned SIMD instructions.
